@@ -11,7 +11,7 @@ The preprocessed data can be found [here](https://www.kaggle.com/datasets/anaxme
 1. Download the fatigueset dataset from it's repository:
 
     ```bash
-    curl https://sensix.tech/datasets/fatigueset/fatigueset.zip
+    curl https://sensix.tech/datasets/fatigueset/fatigueset.zip -o fatigueset.zip
     ```
 
     1.1. Unzip the dataset:
