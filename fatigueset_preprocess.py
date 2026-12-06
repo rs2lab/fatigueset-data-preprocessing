@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
+"""Windowed statistics of FatigueSet's wearable streams, with fatigue labels, one CSV per participant and session.
 
-import os
+Every window starts on a grid from the session's first sensor sample. Self-reports are moved onto that clock (their
+times count from the `start_experiment` marker), and each window takes the report whose stretch holds its midpoint.
+The activity intensity of a session comes from metadata.csv (the study counterbalanced the order).
+"""
 import argparse
-import pandas as pd
 import multiprocessing as mp
-
+import os
+import sys
 from glob import glob
 
+import numpy as np
+import pandas as pd
 
+# Raw streams: statistics of their samples in each window.
 INTERESTING_SENSORS_KIND = {
     'ear_ppg_left.csv': ['green', 'ir', 'red'],
     'ear_ppg_right.csv': ['green', 'ir', 'red'],
@@ -18,196 +25,182 @@ INTERESTING_SENSORS_KIND = {
     'forehead_eeg_raw.csv': ['TP9', 'AF7', 'AF8', 'TP10'],
     'forehead_eeg_theta_abs.csv': ['TP9', 'AF7', 'AF8', 'TP10'],
     'chest_raw_breathing.csv': ['breathing_waveform'],
-    'chest_raw_ecg.csv': ['ecg_waveform'], 
-    'wrist_eda.csv': ['eda'], # Eletrodermal activity
+    'chest_raw_ecg.csv': ['ecg_waveform'],
+    'wrist_eda.csv': ['eda'],  # electrodermal activity
     'wrist_skin_temperature.csv': ['temp'],
-    'wrist_bvp.csv': ['bvp'], # PPG Blood volume pulse
+    'wrist_bvp.csv': ['bvp'],  # PPG blood volume pulse
 }
 
+# Physiology the devices already derived (heart and breathing rate, HRV, beat and breath intervals).
+DERIVED_SENSORS_KIND = {
+    'chest_physiology_summary.csv': ['hr', 'br', 'hrv'],
+    'chest_rr_interval.csv': ['duration'],
+    'chest_bb_interval.csv': ['duration'],
+    'wrist_hr.csv': ['hr'],
+    'wrist_ibi.csv': ['duration'],
+}
+
+# Values the dataset's README marks invalid, per file and column.
+INVALID = {
+    'chest_raw_ecg.csv': {'ecg_waveform': [4095]},
+    'chest_raw_breathing.csv': {'breathing_waveform': [0, 16777216]},
+    'chest_physiology_summary.csv': {'hrv': [65535]},
+}
+# The chest summary's reliability flags: a value is dropped where its flag says unreliable.
+UNRELIABLE = {'hr': 'is_hr_unreliable', 'br': 'is_br_unreliable', 'hrv': 'is_hrv_unreliable'}
+
 STATS = ['min', 'max', 'std', 'mean', 'median']
+INTENSITIES = ('low', 'medium', 'high')
 
 
-def get_sliding_secs_stats(df: pd.DataFrame, columns: list, secs: int) -> pd.DataFrame:
-    """
-    Get tumbling window statistics for a given DataFrame using pandas resample.
-    This is more efficient and robust than the manual loop implementation.
-    
-    Args:
-        df: pandas DataFrame containing the data, MUST have a DatetimeIndex.
-        columns: list of column names to calculate statistics for
-        secs: size of the window in seconds
-    """
-    # Create the aggregation dictionary dynamically
-    # {'TP9': ['min', 'max', ...], 'AF7': ['min', 'max', ...]}
-    agg_dict = {col: STATS for col in columns}
-    
-    # Resample creates time-based bins (windows) and applies aggregations to each.
-    # The '.T.stack().to_frame().T' part is a trick to flatten the multi-level columns.
-    windowed_df = df[columns].resample(f'{secs}s').agg(agg_dict)
-    
-    # Flatten the multi-level column index ('TP9'/'min') into a single level ('TP9_min')
-    windowed_df.columns = [f'{col}_{stat}' for col, stat in windowed_df.columns]
-    
-    return windowed_df
+def read_stream(file_path: str, columns: list) -> pd.DataFrame:
+    """A stream indexed by time; corrupted values (text in a number column) and invalid ones become missing."""
+    df = pd.read_csv(file_path, low_memory=False)
+    name = os.path.basename(file_path)
+    df['timestamp'] = pd.to_numeric(df['timestamp'], errors='coerce')
+    df = df.dropna(subset=['timestamp'])
+    for col in columns:
+        df[col] = pd.to_numeric(df[col], errors='coerce')
+        df.loc[df[col].isin(INVALID.get(name, {}).get(col, [])), col] = np.nan
+        flag = UNRELIABLE.get(col)
+        if name == 'chest_physiology_summary.csv' and flag in df:
+            df.loc[pd.to_numeric(df[flag], errors='coerce') == 1, col] = np.nan
+    df.index = pd.to_datetime(df['timestamp'], unit='ms')
+    return df[columns]
 
 
-def load_user_data_from_path(user_session_path: str, window_secs: int, drop_first_30_secs: bool = True) -> pd.DataFrame:
-    """
-    Load user data from a given path and return a DataFrame with sliding window statistics.
-    This revised version correctly aligns data from all sensors by their timestamps.
-    """
-    sensor_dfs = []
+def window_stats(df: pd.DataFrame, secs: int, origin: pd.Timestamp) -> pd.DataFrame:
+    """Tumbling-window statistics on a grid that starts at `origin`, columns named `<column>_<stat>`."""
+    windowed = df.resample(f'{secs}s', origin=origin).agg({col: STATS for col in df.columns})
+    windowed.columns = [f'{col}_{stat}' for col, stat in windowed.columns]
+    return windowed
 
-    for sensor_file, columns in INTERESTING_SENSORS_KIND.items():
-        file_path = os.path.join(user_session_path, sensor_file)
-        if not os.path.exists(file_path):
-            continue
 
-        df = pd.read_csv(file_path)
-        
-        # Convert timestamp to datetime and set as index for resampling
-        df['timestamp'] = pd.to_datetime(df['timestamp'], unit='ms')
-        df = df.set_index('timestamp')
-
-        # Use the revised, robust function
-        df_stats = get_sliding_secs_stats(df, columns, window_secs)
-        
-        # Add a prefix to distinguish sensor columns
-        sensor_prefix = sensor_file.replace('.csv', '')
-        df_stats = df_stats.rename(columns=lambda c: f"{sensor_prefix}_{c}")
-        sensor_dfs.append(df_stats)
-
-    if not sensor_dfs:
+def load_sensors(session_path: str, window_secs: int) -> pd.DataFrame:
+    """Every stream's window statistics, aligned on the first sensor sample; `from_start_timestamp_secs` is each
+    window's start on that clock."""
+    streams = {}
+    for sensor_file, columns in {**INTERESTING_SENSORS_KIND, **DERIVED_SENSORS_KIND}.items():
+        file_path = os.path.join(session_path, sensor_file)
+        if os.path.exists(file_path):
+            streams[sensor_file.replace('.csv', '')] = read_stream(file_path, columns)
+    streams = {name: df for name, df in streams.items() if not df.empty}
+    if not streams:
         return pd.DataFrame()
+    origin = min(df.index.min() for df in streams.values())
+    data = pd.concat([window_stats(df, window_secs, origin).add_prefix(f'{name}_') for name, df in streams.items()],
+                     axis=1, sort=True)
+    data['from_start_timestamp_secs'] = (data.index - origin).total_seconds()
+    data.attrs['origin_ms'] = origin.value // 1_000_000
+    return data
 
-    # NOTE: This automatically handles different start/end times and missing data between sensors.
-    # Any timestamp that exists in one DataFrame but not another will result in NaNs, which is correct.
-    # TODO: Consider using a different approach to handle missing data, or remove the fields with a high
-    # percentage of NaNs.
-    user_data = pd.concat(sensor_dfs, axis=1)
 
-    # Sort by time, just in case
-    user_data = user_data.sort_index()
+def reports_on_sensor_clock(session_path: str, origin_ms: int) -> pd.DataFrame:
+    """The session's self-reports, `t` in seconds on the sensors' clock (the dataset counts them from
+    start_experiment)."""
+    markers = pd.read_csv(os.path.join(session_path, 'exp_markers.csv'), encoding='utf-8-sig')
+    start_ms = float(markers.loc[markers['eventMarker'] == 'start_experiment', 'utcTime'].iloc[0])
+    reports = pd.read_csv(os.path.join(session_path, 'exp_fatigue.csv'))
+    reports['t'] = reports['mentalFatigueAnswerTime'] + (start_ms - origin_ms) / 1000
+    return reports.sort_values('t')
 
-    # Handle the case where the DataFrame might be empty after processing.
-    if user_data.empty:
-        return pd.DataFrame()
 
-    first_timestamp = user_data.index[0]
-    user_data["from_start_timestamp_secs"] = (user_data.index - first_timestamp).total_seconds()
+def report_scores(times: pd.Series, window_secs: int, reports: pd.DataFrame) -> np.ndarray:
+    """Each window's report: the first answered at or after its midpoint, the last one after it."""
+    k = np.searchsorted(reports['t'].to_numpy(), times.to_numpy() + window_secs / 2, side='left')
+    return reports['mentalFatigueScore'].to_numpy()[np.minimum(k, len(reports) - 1)]
 
+
+def read_metadata(data_path: str) -> pd.DataFrame:
+    """Participant -> session id of each activity intensity (metadata.csv)."""
+    meta = pd.read_csv(os.path.join(data_path, 'metadata.csv'), dtype=str, encoding='utf-8-sig')
+    return meta.set_index('participant_id')
+
+
+def intensity(metadata: pd.DataFrame, uid: str, session_id: str) -> str:
+    row = metadata.loc[uid]
+    return next(level for level in INTENSITIES if row[f'{level}_session'] == session_id)
+
+
+def sessions_of(user_path: str) -> list:
+    return sorted(os.path.basename(p) for p in glob(os.path.join(user_path, '[0-9]*')) if os.path.isdir(p))
+
+
+def user_fatigue_median(user_path: str) -> float:
+    """The median of every mental fatigue report the participant gave, over all sessions."""
+    scores = [pd.read_csv(os.path.join(user_path, s, 'exp_fatigue.csv'))['mentalFatigueScore']
+              for s in sessions_of(user_path)]
+    return pd.concat(scores).median()
+
+
+def load_session(user_path: str, session_id: str, window_secs: int, metadata: pd.DataFrame,
+                 drop_first_30_secs: bool = True, fatigue_median: float = None) -> pd.DataFrame:
+    """One session's windows with its labels:
+    psycho_fatigue          1 when the report is above the participant's median over all sessions;
+    psycho_fatigue_session  1 when the report is above this session's first report (more tired than at its start);
+    activity_intensity      low, medium or high (metadata.csv);
+    physio_fatigue          1 on the high-intensity session, 0 on the low one, empty on the medium one."""
+    session_path = os.path.join(user_path, session_id)
+    data = load_sensors(session_path, window_secs)
+    if data.empty:
+        return data
+    reports = reports_on_sensor_clock(session_path, data.attrs['origin_ms'])
+    median = user_fatigue_median(user_path) if fatigue_median is None else fatigue_median
+    scores = report_scores(data['from_start_timestamp_secs'], window_secs, reports)
+    data['psycho_fatigue'] = (scores > median).astype(int)
+    data['psycho_fatigue_session'] = (scores > reports['mentalFatigueScore'].iloc[0]).astype(int)
+    level = intensity(metadata, os.path.basename(user_path.rstrip('/')), session_id)
+    data['activity_intensity'] = level
+    data['physio_fatigue'] = {'low': 0, 'high': 1}.get(level, np.nan)
     if drop_first_30_secs:
-        # Note: The first row represents the [0, window_secs] interval.
-        # Its 'from_start_timestamp_secs' will be `window_secs`.
-        mask = user_data["from_start_timestamp_secs"] > 30
-        user_data = user_data[mask]
-
-    # Reset index to a standard 0,1,2... index for the final CSV
-    user_data = user_data.reset_index(drop=True)
-
-    return user_data
+        data = data[data['from_start_timestamp_secs'] > 30]
+    return data.reset_index(drop=True)
 
 
-def load_user_data_with_psycho_fatigue(user_session_path: str, window_secs: float, fatigue_median: float, drop_first_30_secs: bool = True) -> pd.DataFrame:
-    """
-    Load user data from a given path and return a DataFrame with psychological fatigue levels included
-    
-    Args:
-        user_session_path: path to the user session directory
-        window_secs: size of the sliding window in seconds
-        fatigue_median: median of the psychological fatigue scores
-        drop_first_30_secs: whether to drop the first 30 seconds of data
-    """
-    user_df = load_user_data_from_path(user_session_path, window_secs, drop_first_30_secs=drop_first_30_secs)
-    user_reported_data = pd.read_csv(os.path.join(user_session_path, "exp_fatigue.csv"))
-
-    mask = user_df['from_start_timestamp_secs'] != user_df['from_start_timestamp_secs']
-
-    user_df["psycho_fatigue"] = 0
-    lastMentalFatigueScore = 0
-    lastFatigueRecordStartTime = 0
-
-    for row in user_reported_data.itertuples():
-        if row.mentalFatigueScore > fatigue_median:
-            mask |= (user_df['from_start_timestamp_secs'] > lastFatigueRecordStartTime) & (user_df['from_start_timestamp_secs'] < row.mentalFatigueAnswerTime)
-
-        lastFatigueRecordStartTime = row.mentalFatigueAnswerTime
-        lastMentalFatigueScore = row.mentalFatigueScore
-
-    if lastMentalFatigueScore > fatigue_median and lastFatigueRecordStartTime < user_df['from_start_timestamp_secs'].max():
-        mask |= user_df['from_start_timestamp_secs'] > lastFatigueRecordStartTime
-
-    user_df.loc[mask, "psycho_fatigue"] = 1 # Set Self reported psychological fatigue levels to 1 = HIGH
-    return user_df
-
-
-def get_user_fatigue_median(user_dir: str) -> float:
-    """
-    Get the median of the psychological fatigue scores for a given user
-    
-    Args:
-        user_dir: path to the user directory
-    """
-    user_data_01 = pd.read_csv(os.path.join(user_dir, "01", "exp_fatigue.csv"))
-    user_data_03 = pd.read_csv(os.path.join(user_dir, "03", "exp_fatigue.csv"))
-    uu = pd.concat([user_data_01, user_data_03], axis=0)
-    return uu['mentalFatigueScore'].median()
-
-
-def process_session(user_path: str, session_id: str, window_secs: int, fatigue_median: float, data_save_dir: str) -> None:
-    """
-    Process a user session and save the data to a file
-    
-    Args:
-        user_path: path to the user directory
-        session_id: session ID (01 or 03)
-        window_secs: size of the sliding window in seconds
-        fatigue_median: median of the psychological fatigue scores
-        data_save_dir: path to save the data
-    """
-    # TODO: needs to better adapt for windows
-    uid = user_path.rstrip('/').split('/')[-1]
+def process_session(user_path: str, session_id: str, window_secs: int, metadata: pd.DataFrame,
+                    data_save_dir: str, drop_first_30_secs: bool) -> str:
+    """Writes one session's CSV; returns None, or what failed."""
+    uid = os.path.basename(user_path.rstrip('/'))
     try:
-        session_data = load_user_data_with_psycho_fatigue(
-            user_session_path=os.path.join(user_path, session_id),
-            window_secs=window_secs,
-            fatigue_median=fatigue_median,
-        )
-        session_data['physio_fatigue'] = 0 if session_id == '01' else 1
+        data = load_session(user_path, session_id, window_secs, metadata, drop_first_30_secs)
         file_path = os.path.join(data_save_dir, f'{uid}_{session_id}.csv')
-        session_data.to_csv(file_path, index=False)
+        data.to_csv(file_path, index=False)
         print(f"Saved {file_path}")
-    except KeyboardInterrupt as e:
+        return None
+    except KeyboardInterrupt:
         raise
     except Exception as e:
-        print(f"Error processing {user_path} {session_id}: {e}")
+        return f"{uid}_{session_id}: {e}"
 
-if __name__ == "__main__":
+
+def process_all(data_path: str, window_secs: int, data_save_dir: str, num_cores: int = 2,
+                drop_first_30_secs: bool = True) -> list:
+    """Every participant's every session; returns the failures."""
+    save_dir = os.path.join(data_save_dir, f"{window_secs}s")
+    os.makedirs(save_dir, exist_ok=True)
+    metadata = read_metadata(data_path)
+    tasks = [(user_path, session_id, window_secs, metadata, save_dir, drop_first_30_secs)
+             for user_path in sorted(glob(os.path.join(data_path, '[0-9]*'))) if os.path.isdir(user_path)
+             for session_id in sessions_of(user_path)]
+    with mp.Pool(processes=min(mp.cpu_count(), num_cores)) as pool:
+        return [failure for failure in pool.starmap(process_session, tasks) if failure]
+
+
+def parse_args(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--data_path", type=str, required=True, help="Path to the data directory")
     parser.add_argument("--window_secs", type=int, required=True, help="Window size in seconds")
-    parser.add_argument("--drop_first_30_secs", type=bool, required=False, default=True, help="Drop first 30 seconds of data")
+    parser.add_argument("--drop_first_30_secs", action=argparse.BooleanOptionalAction, default=True,
+                        help="Drop the first 30 seconds of each session (--no-drop_first_30_secs keeps them)")
     parser.add_argument("--data_save_dir", type=str, required=True, help="Path to save the data")
     parser.add_argument("--num_cores", type=int, default=2, help="Number of CPU cores to use")
-    args = parser.parse_args()
+    return parser.parse_args(argv)
 
-    save_dir = os.path.join(args.data_save_dir, f"{args.window_secs}s")
 
-    if not os.path.exists(save_dir):
-        os.makedirs(save_dir)
-
-    num_cores = min(mp.cpu_count(), args.num_cores)
-
-    with mp.Pool(processes=num_cores) as pool:
-        tasks = []
-        for user_path in glob(os.path.join(args.data_path, '[0-9]*')):
-            if not os.path.isdir(user_path):
-                continue
-            per_user_fatigue_median = get_user_fatigue_median(user_path)
-
-            tasks.append((user_path, '01', args.window_secs, per_user_fatigue_median, save_dir))
-            tasks.append((user_path, '03', args.window_secs, per_user_fatigue_median, save_dir))
-
-        # Execute tasks in parallel
-        pool.starmap(process_session, tasks)
-
+if __name__ == "__main__":
+    args = parse_args()
+    failures = process_all(args.data_path, args.window_secs, args.data_save_dir, args.num_cores,
+                           args.drop_first_30_secs)
+    for failure in failures:
+        print(f"Failed {failure}", file=sys.stderr)
+    sys.exit(1 if failures else 0)
