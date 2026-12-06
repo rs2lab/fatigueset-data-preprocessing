@@ -105,6 +105,17 @@ def reports_on_sensor_clock(session_path: str, origin_ms: int) -> pd.DataFrame:
     return reports.sort_values('t')
 
 
+def first_sample_ms(session_path: str) -> int:
+    """The session's first sensor sample, in ms: the origin `load_sensors` aligns the windows on."""
+    firsts = []
+    for sensor_file in {**INTERESTING_SENSORS_KIND, **DERIVED_SENSORS_KIND}:
+        file_path = os.path.join(session_path, sensor_file)
+        if os.path.exists(file_path):
+            times = pd.to_numeric(pd.read_csv(file_path, usecols=['timestamp'])['timestamp'], errors='coerce')
+            firsts.append(times.min())
+    return int(np.nanmin(firsts))
+
+
 def report_scores(times: pd.Series, window_secs: int, reports: pd.DataFrame) -> np.ndarray:
     """Each window's report: the first answered at or after its midpoint, the last one after it."""
     k = np.searchsorted(reports['t'].to_numpy(), times.to_numpy() + window_secs / 2, side='left')
@@ -157,6 +168,26 @@ def load_session(user_path: str, session_id: str, window_secs: int, metadata: pd
     return data.reset_index(drop=True)
 
 
+def write_reports(data_path: str, data_save_dir: str) -> str:
+    """reports.csv: every self-report, `t` in seconds on its session's sensor clock (as the windows'
+    from_start_timestamp_secs), its mental and physical fatigue scores and the session's activity intensity."""
+    metadata, rows = read_metadata(data_path), []
+    for user_path in sorted(p for p in glob(os.path.join(data_path, '[0-9]*')) if os.path.isdir(p)):
+        uid = os.path.basename(user_path)
+        for session_id in sessions_of(user_path):
+            session_path = os.path.join(user_path, session_id)
+            reports = reports_on_sensor_clock(session_path, first_sample_ms(session_path))
+            rows.append(pd.DataFrame({'participant_id': uid, 'session_id': session_id,
+                                      'measurement': reports['measurementNumber'], 't': reports['t'],
+                                      'mental': reports['mentalFatigueScore'],
+                                      'physical': reports['physicalFatigueScore'],
+                                      'intensity': intensity(metadata, uid, session_id)}))
+    os.makedirs(data_save_dir, exist_ok=True)
+    out = os.path.join(data_save_dir, 'reports.csv')
+    pd.concat(rows).to_csv(out, index=False)
+    return out
+
+
 def process_session(user_path: str, session_id: str, window_secs: int, metadata: pd.DataFrame,
                     data_save_dir: str, drop_first_30_secs: bool) -> str:
     """Writes one session's CSV; returns None, or what failed."""
@@ -201,6 +232,7 @@ if __name__ == "__main__":
     args = parse_args()
     failures = process_all(args.data_path, args.window_secs, args.data_save_dir, args.num_cores,
                            args.drop_first_30_secs)
+    print(f"Saved {write_reports(args.data_path, args.data_save_dir)}")
     for failure in failures:
         print(f"Failed {failure}", file=sys.stderr)
     sys.exit(1 if failures else 0)

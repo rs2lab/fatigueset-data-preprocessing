@@ -88,3 +88,12 @@ def test_every_session_is_processed(data, tmp_path):
     failed = fp.process_all(str(data), 10, str(tmp_path / "out"), num_cores=1)
     assert failed == [] and sorted(p.name for p in (tmp_path / "out" / "10s").iterdir()) == \
         ["01_01.csv", "01_02.csv", "01_03.csv"]
+
+
+def test_the_reports_are_exported_on_the_sensors_clock(data, tmp_path):
+    out = fp.write_reports(str(data), str(tmp_path))
+    df = pd.read_csv(out, dtype={"participant_id": str, "session_id": str})
+    first = df[(df.session_id == "01")].sort_values("measurement")
+    assert first["t"].tolist() == [50, 110, 170]
+    assert first["mental"].tolist() == [10, 30, 50] and first["intensity"].eq("medium").all()
+    assert len(df) == 9

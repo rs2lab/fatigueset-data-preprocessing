@@ -45,6 +45,8 @@ The preprocessed data can be found [here](https://www.kaggle.com/datasets/anaxme
     - `psycho_fatigue_session`: 1 when the report is above the session's first report (more tired than at its start).
     - `activity_intensity` (`low`, `medium` or `high`, from the dataset's `metadata.csv`: the order was counterbalanced) and `physio_fatigue` (1 on the high-intensity session, 0 on the low one, empty on the medium one).
 
+   Beside the window folders, `reports.csv` lists every self-report: participant, session, measurement, `t` (seconds on the session's sensor clock, as `from_start_timestamp_secs`), the mental and physical fatigue scores (0 to 100) and the session's activity intensity.
+
 6. Tests: `python -m pytest -q`.
 
 7. Don't be afraid to create an issue if you have suggestions to improve the data preprocessing process.
